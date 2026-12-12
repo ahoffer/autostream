@@ -107,6 +107,10 @@ fn reply(body: Value, status: u16) -> ApiReply {
     ApiReply { body, status }
 }
 
+fn stream_not_found() -> ApiReply {
+    reply(json!({"error": "Stream not found"}), 404)
+}
+
 /// Runs on the supervisor thread, never on the submitting HTTP task.
 pub fn execute_request(
     registry: &mut StreamRegistry,
@@ -139,20 +143,19 @@ pub fn execute_request(
         Command::StopPlaying(filename) => registry.stop_file(&filename)?,
         Command::StartAll => registry.start_all_streams()?,
         Command::StopAll => registry.stop_all_streams(true)?,
-        Command::Start(name)
-        | Command::Stop(name)
-        | Command::Delete(name)
-        | Command::Settings(name, _)
-            if !registry.has_stream(&name) =>
-        {
-            return Ok(reply(json!({"error": "Stream not found"}), 404));
+        Command::Delete(name) | Command::Settings(name, _) if !registry.has_stream(&name) => {
+            return Ok(stream_not_found());
         }
         Command::Start(name) => {
-            let (stream, services) = registry.stream_mut(&name).expect("checked above");
+            let Some((stream, services)) = registry.stream_mut(&name) else {
+                return Ok(stream_not_found());
+            };
             stream.start_streaming(services)?
         }
         Command::Stop(name) => {
-            let (stream, services) = registry.stream_mut(&name).expect("checked above");
+            let Some((stream, services)) = registry.stream_mut(&name) else {
+                return Ok(stream_not_found());
+            };
             stream.stop_streaming(services)?
         }
         Command::Delete(name) => registry.delete_stream(&name)?,

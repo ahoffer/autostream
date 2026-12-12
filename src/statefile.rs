@@ -1,7 +1,7 @@
 //! Atomic, scoped persistence of streams and settings.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -134,15 +134,22 @@ impl StreamStateStore {
         Ok(())
     }
 
+    /// Writes a temporary file, syncs it, renames it over the state file, then syncs the
+    /// directory so the rename itself survives a power loss.
     fn write(&self, document: &StateDocument) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let directory = match self.path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(directory)?;
         let temp = self.path.with_extension("tmp");
         let mut text = serde_json::to_string_pretty(document)?;
         text.push('\n');
-        fs::write(&temp, text)?;
-        fs::rename(&temp, &self.path)
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, &self.path)?;
+        fs::File::open(directory)?.sync_all()
     }
 
     fn commit(&mut self, document: StateDocument) -> io::Result<()> {
@@ -151,34 +158,30 @@ impl StreamStateStore {
         Ok(())
     }
 
-    fn streams_mut(document: &mut StateDocument) -> &mut Map<String, Value> {
-        let streams = document
-            .entry("streams")
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !streams.is_object() {
-            *streams = Value::Object(Map::new());
+    /// Loaded documents are validated to hold a streams object.
+    fn streams_mut(document: &mut StateDocument) -> io::Result<&mut Map<String, Value>> {
+        match document.get_mut("streams") {
+            Some(Value::Object(streams)) => Ok(streams),
+            _ => Err(invalid("Saved document has no streams object".to_string())),
         }
-        streams
-            .as_object_mut()
-            .expect("streams was just made an object")
     }
 
     pub fn save_stream(&mut self, name: &str, record: &StreamRecord) -> io::Result<()> {
         let mut document = self.load()?;
-        Self::streams_mut(&mut document).insert(name.to_string(), serde_json::to_value(record)?);
+        Self::streams_mut(&mut document)?.insert(name.to_string(), serde_json::to_value(record)?);
         self.commit(document)
     }
 
     pub fn delete_stream(&mut self, name: &str) -> io::Result<()> {
         let mut document = self.load()?;
-        Self::streams_mut(&mut document).shift_remove(name);
+        Self::streams_mut(&mut document)?.shift_remove(name);
         self.commit(document)
     }
 
     /// Move a record to a new name, keeping its place in the order the streams were created.
     pub fn rename_stream(&mut self, previous: &str, name: &str) -> io::Result<()> {
         let mut document = self.load()?;
-        let streams = Self::streams_mut(&mut document);
+        let streams = Self::streams_mut(&mut document)?;
         let renamed: Map<String, Value> = streams
             .iter()
             .map(|(key, record)| {
